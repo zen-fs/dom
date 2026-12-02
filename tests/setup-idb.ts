@@ -10,10 +10,4 @@ await copyAsync(data);
 
 after(() => {
 	indexedDB.deleteDatabase('test');
-
-	/**
-	 * @todo Actually fix whatever is preventing the process from exiting
-	 */
-	// @ts-expect-error 2339
-	for (const handle of process._getActiveHandles()) handle.unref();
 });

@@ -144,7 +144,9 @@ async function createDB(name: string, indexedDB: IDBFactory = globalThis.indexed
 		db.createObjectStore(name);
 	};
 
-	return await wrap(req);
+	const db = await wrap(req);
+	db.onversionchange = () => db.close();
+	return db;
 }
 
 export class IndexedDBStore implements Store {
