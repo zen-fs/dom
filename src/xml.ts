@@ -122,17 +122,19 @@ export class XMLFS extends Sync(FileSystem) {
 
 	public syncSync(): void {}
 
-	public readSync(path: string, buffer: Uint8Array, offset: number, end: number): void {
+	public readSync(path: string, buffer: Uint8Array, offset: number, end: number): number {
 		const node = this.get('read', path);
 		const raw = encodeASCII(node.textContent.slice(offset, end));
 		buffer.set(raw);
+		return raw.byteLength;
 	}
 
-	public writeSync(path: string, buffer: Uint8Array, offset: number): void {
+	public writeSync(path: string, buffer: Uint8Array, offset: number): number {
 		const node = this.get('write', path);
 		const data = decodeASCII(buffer);
 		const after = node.textContent.slice(offset + data.length);
 		node.textContent = node.textContent.slice(0, offset) + data + after;
+		return buffer.byteLength;
 	}
 
 	public toString(): string {
