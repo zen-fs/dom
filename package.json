@@ -57,9 +57,9 @@
 		"typescript": "^6.0.0"
 	},
 	"peerDependencies": {
-		"@zenfs/core": "^2.9.0",
+		"@zenfs/core": "^2.9.1",
 		"kerium": "^1.5.0",
-		"utilium": "^3.0.0"
+		"utilium": "^3.12.0"
 	},
 	"keywords": [
 		"filesystem",

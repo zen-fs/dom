@@ -2,6 +2,7 @@
 import type { Backend, SharedConfig, Store } from '@zenfs/core';
 import { StoreFS, Transaction } from '@zenfs/core';
 import { log, withErrno } from 'kerium';
+import { AsyncQueue } from 'utilium/async-queue';
 import { convertException } from './utils.js';
 
 /** Note a failed request is not prevented from aborting its transaction, so changes stay atomic */
@@ -32,16 +33,8 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 
 	protected isFinished = false;
 
-	protected asyncDone: Promise<unknown> = Promise.resolve();
-
-	/**
-	 * Run a asynchronous operation from a sync context. Not magic and subject to (race) conditions.
-	 * @internal
-	 */
-	protected async(promise: Promise<unknown>): void {
-		this.asyncDone = Promise.all([this.asyncDone, promise]);
-		this.asyncDone.catch(() => {});
-	}
+	/** Requests made by synchronous methods */
+	protected readonly pending = new AsyncQueue();
 
 	public constructor(
 		public tx: IDBTransaction,
@@ -94,7 +87,7 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 	}
 
 	public setSync(id: number, data: Uint8Array): void {
-		this.async(this.set(id, data));
+		this.pending.add(this.set(id, data));
 	}
 
 	public async remove(id: number): Promise<void> {
@@ -103,11 +96,12 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 	}
 
 	public removeSync(id: number): void {
-		this.async(this.remove(id));
+		this.pending.add(this.remove(id));
 	}
 
 	public async commit(): Promise<void> {
-		await this.asyncDone;
+		await this.pending.settled();
+		this.pending.throwIfError();
 		if (!this.isFinished) this.tx.commit();
 		await this.finished;
 		this.store.apply(this.changes, this.id);
@@ -121,7 +115,7 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 	}
 
 	public async abort(): Promise<void> {
-		await this.asyncDone.catch(() => {});
+		await this.pending.settled();
 		this.abortSync();
 		await this.finished.catch(() => {});
 	}
