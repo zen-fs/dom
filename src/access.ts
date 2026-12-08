@@ -203,7 +203,7 @@ export class WebAccessFS extends Async(IndexFS) {
 		const file = await handle.getFile();
 		const data = await file.arrayBuffer();
 
-		if (data.byteLength < end - offset)
+		if (data.byteLength < end)
 			throw alert(
 				withErrno(
 					'EIO',
