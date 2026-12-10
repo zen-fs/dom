@@ -36,8 +36,7 @@
 	"exports": {
 		".": "./dist/index.js",
 		"./*": "./dist/*.js",
-		"./*.js": "./dist/*.js",
-		"./devices": "./dist/devices/index.js"
+		"./*.js": "./dist/*.js"
 	},
 	"scripts": {
 		"format": "prettier --write .",
