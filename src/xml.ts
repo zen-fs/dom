@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 import type { Backend, CreationOptions, InodeLike, StatsLike } from '@zenfs/core';
-import { withErrno, type Exception } from 'kerium';
+import { withErrno } from 'kerium';
 import { _inode_fields, constants, FileSystem, Inode, Sync } from '@zenfs/core';
 import { basename, dirname } from '@zenfs/core/path';
 import { decodeASCII, encodeASCII } from 'utilium';
@@ -18,14 +18,17 @@ function get_stats(node: Element): Inode {
 		if (value === null) continue;
 		stats[key] = key == 'ino' || key == 'data' ? BigInt('0x' + value) : parseInt(value, 16);
 	}
-	return new Inode(stats);
+	const inode = new Inode(stats);
+	inode.attributes.fromJSON(JSON.parse(node.getAttribute('attributes') ?? '{}') as Record<string, string>);
+	return inode;
 }
 
 function set_stats(node: Element, stats: Readonly<Partial<InodeLike>>): void {
-	for (const key of Object.keys(stats) as (keyof InodeLike)[]) {
-		if (!(key in _inode_fields) || stats[key] === undefined) continue;
-		node.setAttribute(key, stats[key].toString(16));
+	for (const key of _inode_fields) {
+		const value = stats[key];
+		if (value !== undefined) node.setAttribute(key, value.toString(16));
 	}
+	if (stats.attributes) node.setAttribute('attributes', JSON.stringify(stats.attributes.toJSON()));
 }
 
 function get_paths(node: Element, contents: boolean = false): string[] {
@@ -40,6 +43,9 @@ function get_paths(node: Element, contents: boolean = false): string[] {
 }
 
 export class XMLFS extends Sync(FileSystem) {
+	/** The inode number given to the next file or directory */
+	protected nextIno = 1n;
+
 	public constructor(
 		/**
 		 * @inheritDoc XMLOptions.root
@@ -48,18 +54,30 @@ export class XMLFS extends Sync(FileSystem) {
 	) {
 		super(0x20786d6c, 'xmltmpfs');
 
-		try {
-			this.mkdirSync('/', { uid: 0, gid: 0, mode: 0o777 });
-		} catch (e: any) {
-			const error = e as Exception;
-			if (error.code != 'EEXIST') throw error;
+		for (const node of Array.from(this.root.children)) {
+			const { ino } = get_stats(node);
+			if (ino >= this.nextIno) this.nextIno = ino + 1n;
 		}
+
+		if (!this.existsSync('/')) this.create('mkdir', '/', { ino: 0n, mode: constants.S_IFDIR | 0o777, uid: 0, gid: 0 }).textContent = '[]';
 	}
 
 	public renameSync(oldPath: string, newPath: string): void {
 		const node = this.get('rename', oldPath);
-		this.remove('rename', node, oldPath);
+		if (this.existsSync(newPath)) {
+			const target = this.get('rename', newPath);
+			if (target === node) return;
+			this.remove('rename', target, newPath);
+		}
 		this.add('rename', node, newPath);
+		this.remove('rename', node, oldPath);
+
+		if (!(get_stats(node).mode & constants.S_IFDIR)) return;
+
+		for (const child of Array.from(this.root.children)) {
+			const paths = get_paths(child).map(path => (path.startsWith(oldPath + '/') ? newPath + path.slice(oldPath.length) : path));
+			child.setAttribute('paths', JSON.stringify(paths));
+		}
 	}
 
 	public statSync(path: string): Inode {
@@ -69,6 +87,7 @@ export class XMLFS extends Sync(FileSystem) {
 	public createFileSync(path: string, options: CreationOptions): Inode {
 		const parent = this.statSync(dirname(path));
 		const inode = new Inode({
+			ino: this.nextIno++,
 			mode: options.mode | constants.S_IFREG,
 			uid: parent.mode & constants.S_ISUID ? parent.uid : options.uid,
 			gid: parent.mode & constants.S_ISGID ? parent.gid : options.gid,
@@ -85,14 +104,15 @@ export class XMLFS extends Sync(FileSystem) {
 
 	public rmdirSync(path: string): void {
 		const node = this.get('rmdir', path);
-		if (node.textContent?.length) throw withErrno('ENOTEMPTY');
 		if (!(get_stats(node).mode & constants.S_IFDIR)) throw withErrno('ENOTDIR');
+		if (this.readdirSync(path).length) throw withErrno('ENOTEMPTY');
 		this.remove('rmdir', node, path);
 	}
 
 	public mkdirSync(path: string, options: CreationOptions): InodeLike {
 		const parent = this.statSync(dirname(path));
 		const inode = new Inode({
+			ino: this.nextIno++,
 			mode: options.mode | constants.S_IFDIR,
 			uid: parent.mode & constants.S_ISUID ? parent.uid : options.uid,
 			gid: parent.mode & constants.S_ISGID ? parent.gid : options.gid,
@@ -119,6 +139,9 @@ export class XMLFS extends Sync(FileSystem) {
 	public touchSync(path: string, metadata: Partial<InodeLike>): void {
 		const node = this.get('touch', path);
 		set_stats(node, metadata);
+		if (metadata.size === undefined || get_stats(node).mode & constants.S_IFDIR) return;
+		const content = node.textContent ?? '';
+		node.textContent = metadata.size < content.length ? content.slice(0, metadata.size) : content.padEnd(metadata.size, '\0');
 	}
 
 	public syncSync(): void {}
@@ -153,16 +176,10 @@ export class XMLFS extends Sync(FileSystem) {
 
 	protected create(syscall: string, path: string, stats: Partial<InodeLike> & Pick<StatsLike, 'mode'>): Element {
 		if (this.existsSync(path)) throw withErrno('EEXIST');
-		const node = document.createElement('file');
+		const node = this.root.ownerDocument.createElement('file');
+		set_stats(node, stats);
 		this.add(syscall, node, path);
-		set_stats(
-			node,
-			new Inode({
-				...stats,
-				uid: stats.mode,
-			})
-		);
-		this.root.append(node);
+		this.root.appendChild(node);
 		return node;
 	}
 
@@ -194,7 +211,7 @@ export class XMLFS extends Sync(FileSystem) {
 		}
 
 		if (!paths.length) {
-			node.remove();
+			node.parentNode?.removeChild(node);
 		} else {
 			node.setAttribute('paths', JSON.stringify(paths));
 			node.setAttribute('nlink', paths.length.toString(16));
