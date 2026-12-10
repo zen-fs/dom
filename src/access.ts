@@ -265,15 +265,6 @@ export class WebAccessFS extends Async(IndexFS) {
 		this.index.set(path, inode);
 	}
 
-	/**
-	 * Do not use!
-	 * @deprecated @internal @hidden
-	 * @todo [breaking] remove this
-	 */
-	public async writeFile(path: string, data: Uint8Array): Promise<void> {
-		return this.write(path, data, 0);
-	}
-
 	protected async _create(path: string, inode: Inode): Promise<void> {
 		const handle = await this.get('directory', dirname(path));
 		const file = await handle.getFileHandle(basename(path), { create: true }).catch((ex: DOMException) => _throw(convertException(ex, path)));
