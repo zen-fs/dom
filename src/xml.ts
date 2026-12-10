@@ -12,10 +12,11 @@ export interface XMLOptions {
 }
 
 function get_stats(node: Element): Inode {
-	const stats: Partial<InodeLike> = {};
+	const stats: Record<string, number | bigint> = {};
 	for (const key of _inode_fields) {
 		const value = node.getAttribute(key);
-		if (value !== null && value !== undefined) stats[key] = parseInt(value, 16);
+		if (value === null) continue;
+		stats[key] = key == 'ino' || key == 'data' ? BigInt('0x' + value) : parseInt(value, 16);
 	}
 	return new Inode(stats);
 }

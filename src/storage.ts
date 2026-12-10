@@ -29,11 +29,14 @@ export class WebStorageStore implements Store, SyncMapStore {
 		return new SyncMapTransaction(this);
 	}
 
-	public keys(): Iterable<number> {
-		return Object.keys(this.storage).map(k => Number(k));
+	/** Keys that are not IDs belong to something else and are skipped */
+	public keys(): Iterable<bigint> {
+		return Object.keys(this.storage)
+			.filter(key => /^\d+$/.test(key))
+			.map(key => BigInt(key));
 	}
 
-	public get(key: number): Uint8Array | undefined {
+	public get(key: bigint): Uint8Array | undefined {
 		const data = this.storage.getItem(key.toString());
 		if (typeof data != 'string') {
 			return;
@@ -42,7 +45,7 @@ export class WebStorageStore implements Store, SyncMapStore {
 		return encodeASCII(data);
 	}
 
-	public set(key: number, data: Uint8Array): void {
+	public set(key: bigint, data: Uint8Array): void {
 		try {
 			this.storage.setItem(key.toString(), decodeASCII(data));
 		} catch {
@@ -50,7 +53,7 @@ export class WebStorageStore implements Store, SyncMapStore {
 		}
 	}
 
-	public delete(key: number): void {
+	public delete(key: bigint): void {
 		try {
 			this.storage.removeItem(key.toString());
 		} catch (e: any) {

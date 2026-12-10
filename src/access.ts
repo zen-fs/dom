@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-import type { Backend, FileSystem, InodeLike } from '@zenfs/core';
-import { Async, constants, IndexFS, InMemory, Inode, isFile } from '@zenfs/core';
+import type { Backend, InodeLike } from '@zenfs/core';
+import { Async, constants, IndexFS, Inode, isDirectory, isFile } from '@zenfs/core';
 import { basename, dirname, join } from '@zenfs/core/path';
 import type { Exception } from 'kerium';
 import { log, withErrno } from 'kerium';
-import { alert, notice } from 'kerium/log';
+import { notice } from 'kerium/log';
 import { _throw } from 'utilium';
 import { convertException } from './utils.js';
 import { Semaphore } from 'kerium/locks';
@@ -98,18 +98,15 @@ export class WebAccessFS extends Async(IndexFS) {
 			if (isKind(handle, 'file')) {
 				const { lastModified, size } = await handle.getFile();
 
-				this.index.set(path, new Inode({ mode: 0o644 | constants.S_IFREG, size, mtimeMs: lastModified, ino, data: ino + 1 }));
+				this.index.set(path, new Inode({ mode: 0o644 | constants.S_IFREG, size, mtimeMs: lastModified, ino, data: ino + 1n }));
 				continue;
 			}
 
 			if (!isKind(handle, 'directory')) throw withErrno('EIO', 'Invalid handle');
 
-			this.index.set(path, new Inode({ mode: 0o777 | constants.S_IFDIR, size: 0, ino, data: ino + 1 }));
+			this.index.set(path, new Inode({ mode: 0o777 | constants.S_IFDIR, size: 0, ino, data: ino + 1n }));
 		}
 	}
-
-	/** @hidden */
-	_sync: FileSystem = InMemory.create({ label: 'accessfs-cache' });
 
 	public constructor(
 		protected readonly root: FileSystemDirectoryHandle,
@@ -131,7 +128,7 @@ export class WebAccessFS extends Async(IndexFS) {
 
 			const handle = await this.get(null, path);
 			const ino = this.index._alloc();
-			const inode = new Inode({ ino, data: ino + 1 });
+			const inode = new Inode({ ino, data: ino + 1n });
 
 			if (isKind(handle, 'file')) {
 				const file = await handle.getFile();
@@ -196,29 +193,16 @@ export class WebAccessFS extends Async(IndexFS) {
 		throw log.crit(withErrno('ENOSYS'));
 	}
 
-	public async read(path: string, buffer: Uint8Array, offset: number, end: number): Promise<void> {
-		if (end <= offset) return;
+	public async read(path: string, buffer: Uint8Array, offset: number, end: number): Promise<number> {
+		if (end <= offset) return 0;
 		const handle = await this.get('file', path);
-
 		const file = await handle.getFile();
-		const data = await file.arrayBuffer();
-
-		if (data.byteLength < end)
-			throw alert(
-				withErrno(
-					'EIO',
-					[
-						'Unexpected mismatch in file data size. This should not happen.',
-						`tried to read ${end - offset} bytes but the file is ${data.byteLength} bytes.`,
-						`path: ${path}`,
-					].join('\n' + ' '.repeat(24))
-				)
-			);
-
-		buffer.set(new Uint8Array(data, offset, end - offset));
+		const data = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+		buffer.set(data);
+		return data.byteLength;
 	}
 
-	public async write(path: string, buffer: Uint8Array, offset: number): Promise<void> {
+	public async write(path: string, buffer: Uint8Array, offset: number): Promise<number> {
 		if (isResizable(buffer.buffer) || _isShared(buffer.buffer)) {
 			const newBuffer = new Uint8Array(new ArrayBuffer(buffer.byteLength), buffer.byteOffset, buffer.byteLength);
 			newBuffer.set(buffer);
@@ -241,12 +225,9 @@ export class WebAccessFS extends Async(IndexFS) {
 			if (!this.disableHandleCache) this._handles.set(path, handle);
 		}
 
-		if (isDir) return;
+		if (isDir) return buffer.byteLength;
 
-		if (isKind(handle, 'directory')) {
-			log.crit(withErrno('EIO', 'Mismatch in entry kind on write'));
-			return;
-		}
+		if (isKind(handle, 'directory')) throw log.crit(withErrno('EIO', 'Mismatch in entry kind on write'));
 
 		const writable = await handle.createWritable({ keepExistingData: true });
 
@@ -263,18 +244,19 @@ export class WebAccessFS extends Async(IndexFS) {
 		const { size, lastModified } = await handle.getFile();
 		inode.update({ size, mtimeMs: lastModified });
 		this.index.set(path, inode);
+		return buffer.byteLength;
 	}
 
 	protected async _create(path: string, inode: Inode): Promise<void> {
-		const handle = await this.get('directory', dirname(path));
-		const file = await handle.getFileHandle(basename(path), { create: true }).catch((ex: DOMException) => _throw(convertException(ex, path)));
-		if (!this.disableHandleCache) this._handles.set(path, file);
+		const parent = await this.get('directory', dirname(path));
+		const handle = await (
+			isDirectory(inode) ? parent.getDirectoryHandle(basename(path), { create: true }) : parent.getFileHandle(basename(path), { create: true })
+		).catch((ex: DOMException) => _throw(convertException(ex, path)));
+		if (!this.disableHandleCache) this._handles.set(path, handle);
 	}
 
-	public async _mkdir(path: string): Promise<void> {
-		const handle = await this.get('directory', dirname(path));
-		const dir = await handle.getDirectoryHandle(basename(path), { create: true }).catch((ex: DOMException) => _throw(convertException(ex, path)));
-		if (!this.disableHandleCache) this._handles.set(path, dir);
+	protected _createSync(): void {
+		throw log.crit(withErrno('ENOSYS'));
 	}
 
 	protected async get<const T extends FileSystemHandleKind | null>(kind: T = null as T, path: string): Promise<HKindToType<T>> {
@@ -322,7 +304,7 @@ const _WebAccess = {
 	},
 	async create(options: WebAccessOptions) {
 		const fs = new WebAccessFS(options.handle, options.disableHandleCache);
-		fs._crossCopySemaphore = new Semaphore(options.maxOpenFilesForCopy ?? 128);
+		fs._cacheSemaphore = new Semaphore(options.maxOpenFilesForCopy ?? 128);
 		await fs._loadMetadata(options.metadata);
 		return fs;
 	},

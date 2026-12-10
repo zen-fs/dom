@@ -5,6 +5,16 @@ import { log, withErrno } from 'kerium';
 import { AsyncQueue } from 'utilium/async-queue';
 import { convertException } from './utils.js';
 
+/** IDs are stored as numbers when they fit, which keeps keys written before IDs were 64-bit, and as decimal strings otherwise */
+function toKey(id: bigint): number | string {
+	return id <= Number.MAX_SAFE_INTEGER ? Number(id) : id.toString();
+}
+
+function fromKey(key: IDBValidKey): bigint {
+	if (typeof key !== 'number' && typeof key !== 'string') throw new TypeError('Unexpected key type or value:');
+	return BigInt(key);
+}
+
 /** Note a failed request is not prevented from aborting its transaction, so changes stay atomic */
 function wrap<T>(request: IDBRequest<T>): Promise<T> {
 	const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -23,7 +33,7 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 	private _idb: IDBObjectStore;
 
 	/** Changes made by this transaction, where `undefined` means the key was removed */
-	protected readonly changes = new Map<number, Uint8Array | undefined>();
+	protected readonly changes = new Map<bigint, Uint8Array | undefined>();
 
 	/** Where this transaction is in the order IndexedDB runs transactions */
 	protected readonly id: number;
@@ -57,19 +67,19 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 		this.finished.catch(() => {});
 	}
 
-	public async keys(): Promise<Iterable<number>> {
-		return (await wrap(this._idb.getAllKeys())).map(Number);
+	public async keys(): Promise<Iterable<bigint>> {
+		return (await wrap(this._idb.getAllKeys())).map(fromKey);
 	}
 
-	public async get(id: number): Promise<Uint8Array | undefined> {
+	public async get(id: bigint): Promise<Uint8Array | undefined> {
 		if (this.changes.has(id)) return this.changes.get(id)?.slice();
-		const data: Uint8Array | undefined = await wrap(this._idb.get(id));
+		const data: Uint8Array | undefined = await wrap(this._idb.get(toKey(id)));
 		this.store.cacheRead(id, data, this.id);
 		return data;
 	}
 
 	/** Throws `EAGAIN` and loads the data in the background if it exists but is not cached */
-	public getSync(id: number): Uint8Array | undefined {
+	public getSync(id: bigint): Uint8Array | undefined {
 		if (this.changes.has(id)) return this.changes.get(id)?.slice();
 
 		const cached = this.store.cache.get(id);
@@ -81,21 +91,21 @@ export class IndexedDBTransaction extends Transaction<IndexedDBStore> {
 		throw withErrno('EAGAIN');
 	}
 
-	public async set(id: number, data: Uint8Array): Promise<void> {
+	public async set(id: bigint, data: Uint8Array): Promise<void> {
 		this.changes.set(id, data.slice());
-		await wrap(this._idb.put(data, id));
+		await wrap(this._idb.put(data, toKey(id)));
 	}
 
-	public setSync(id: number, data: Uint8Array): void {
+	public setSync(id: bigint, data: Uint8Array): void {
 		this.pending.add(this.set(id, data));
 	}
 
-	public async remove(id: number): Promise<void> {
+	public async remove(id: bigint): Promise<void> {
 		this.changes.set(id, undefined);
-		await wrap(this._idb.delete(id));
+		await wrap(this._idb.delete(toKey(id)));
 	}
 
-	public removeSync(id: number): void {
+	public removeSync(id: bigint): void {
 		this.pending.add(this.remove(id));
 	}
 
@@ -147,18 +157,18 @@ export class IndexedDBStore implements Store {
 	public readonly flags = ['atomic'] as const;
 
 	/** Committed data, for synchronous reads */
-	public readonly cache = new Map<number, Uint8Array>();
+	public readonly cache = new Map<bigint, Uint8Array>();
 
 	/** Every key in the database, so data that is not cached can be told apart from data that does not exist */
-	public readonly ids = new Set<number>();
+	public readonly ids = new Set<bigint>();
 
 	/** For each key, the order of the transaction whose data for it is cached, so older data does not replace newer data */
-	protected readonly cachedTxData = new Map<number, number>();
+	protected readonly cachedTxData = new Map<bigint, number>();
 
 	protected _txId = 0;
 
 	/** Keys being loaded by synchronous reads that were not cached */
-	protected readonly loading = new Set<number>();
+	protected readonly loading = new Set<bigint>();
 
 	public constructor(protected db: IDBDatabase) {}
 
@@ -183,7 +193,7 @@ export class IndexedDBStore implements Store {
 		return this._txId++;
 	}
 
-	protected cacheData(id: number, data: Uint8Array | undefined, tx: number): void {
+	protected cacheData(id: bigint, data: Uint8Array | undefined, tx: number): void {
 		if ((this.cachedTxData.get(id) ?? -1) > tx) return;
 		this.cachedTxData.set(id, tx);
 		if (data) {
@@ -199,7 +209,7 @@ export class IndexedDBStore implements Store {
 	 * Caches data read by the transaction at `tx`.
 	 * @internal
 	 */
-	public cacheRead(id: number, data: Uint8Array | undefined, tx: number): void {
+	public cacheRead(id: bigint, data: Uint8Array | undefined, tx: number): void {
 		this.cacheData(id, data?.slice(), tx);
 	}
 
@@ -207,7 +217,7 @@ export class IndexedDBStore implements Store {
 	 * Caches the changes committed by the transaction at `tx`.
 	 * @internal
 	 */
-	public apply(changes: Map<number, Uint8Array | undefined>, tx: number): void {
+	public apply(changes: Map<bigint, Uint8Array | undefined>, tx: number): void {
 		for (const [id, data] of changes) this.cacheData(id, data, tx);
 	}
 
@@ -215,12 +225,12 @@ export class IndexedDBStore implements Store {
 	 * Loads data into the cache in the background, using a separate transaction.
 	 * @internal
 	 */
-	public load(id: number): void {
+	public load(id: bigint): void {
 		if (this.loading.has(id)) return;
 		this.loading.add(id);
 
 		const txId = this._nextTxId();
-		wrap(this.db.transaction(this.name, 'readonly').objectStore(this.name).get(id))
+		wrap(this.db.transaction(this.name, 'readonly').objectStore(this.name).get(toKey(id)))
 			.then((data: Uint8Array | undefined) => this.cacheRead(id, data, txId))
 			.catch((e: unknown) => log.warn(`IndexedDB: failed to load ${id}: ${String(e)}`))
 			.finally(() => this.loading.delete(id));
@@ -235,7 +245,7 @@ export class IndexedDBStore implements Store {
 		const store = this.db.transaction(this.name, 'readonly').objectStore(this.name);
 		// Both iterate in ascending key order, so the results line up index for index.
 		const [keys, values] = await Promise.all([wrap(store.getAllKeys()), wrap(store.getAll())]);
-		for (let i = 0; i < keys.length; i++) this.cacheData(Number(keys[i]), values[i] as Uint8Array | undefined, txId);
+		for (let i = 0; i < keys.length; i++) this.cacheData(fromKey(keys[i]), values[i] as Uint8Array | undefined, txId);
 	}
 
 	/**
@@ -244,7 +254,7 @@ export class IndexedDBStore implements Store {
 	 */
 	public async loadKeys(): Promise<void> {
 		const keys = await wrap(this.db.transaction(this.name, 'readonly').objectStore(this.name).getAllKeys());
-		for (const key of keys) this.ids.add(Number(key));
+		for (const key of keys) this.ids.add(fromKey(key));
 	}
 }
 
@@ -307,8 +317,8 @@ const _IndexedDB = {
 		const db = await createDB(options.storeName || 'zenfs', options.idbFactory);
 		const store = new IndexedDBStore(db);
 		const fs = new StoreFS(store);
-		if (options?.disableAsyncCache) {
-			log.notice('Async preloading disabled for IndexedDB');
+		if (options.cache !== undefined && !options.cache) {
+			log.notice('Caching disabled for IndexedDB, only loading keys');
 			await store.loadKeys();
 			return fs;
 		}
